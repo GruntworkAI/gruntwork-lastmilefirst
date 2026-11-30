@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-11-29
+
+**After upgrading, nothing is required.** To close a repo's `.gitignore` gap, run `/run-scan-secrets --apply gitignore-patterns` in it.
+
+### Added
+
+- **scan-secrets: the secret-file ignore patterns are written, not only reported.** `--audit` and the first-push audit reported missing `.gitignore` patterns and left the edit to the user. A new local item, `gitignore-patterns`, appends the missing ones to `.gitignore` under one comment line (creating the file when absent), and a second apply says "already set". A file git already tracks that matches a pattern being added is reported with the `git rm --cached` command to untrack it, never hidden, because an ignore pattern does not untrack a tracked file.
+- **scan-secrets: local proposal items.** `--audit --propose` prints items that change this checkout rather than GitHub in their own block, "Local proposal (this checkout; nothing is applied without --apply <id>)". They need no GitHub access, no remote, and no admin rights. `--apply` takes GitHub and local ids in one call, checks every id before writing anything, applies the GitHub items first, and prints local results in the same before and after form.
+- **organize-project: the ignore patterns in a new project.** In a git repo, setting up the structure also writes the same `.gitignore` block, under the same gating as creating the directories (a dry run only reports it). A directory that is not a git repo is left alone.
+
+### Changed
+
+- **scan-secrets: one list of secret-file patterns.** The `.gitignore` check and the git-history check read one 14-entry list instead of two lists that disagreed. The ignore check gains `*.keystore`, so a repo that had all 13 earlier patterns shows one missing until the item is applied. The history check gains `.env.*`, `*.tfstate`, `*.tfstate.*`, `terraform.tfvars`, `terraform.tfvars.*`, and `*.credentials`, so a committed example file such as `.env.example` is now listed there. The old names `REQUIRED_GITIGNORE_PATTERNS` and `DANGEROUS_FILE_PATTERNS` remain as aliases for this release.
+- **scan-secrets: the first-push warning names the fix.** The missing-patterns warning ends with `run /run-scan-secrets --apply gitignore-patterns`.
+
 ## [0.39.1] - 2026-11-22
 
 **After upgrading, nothing is required.** On the desktop app, update the plugin there too: it does not follow the version Claude Code has.
