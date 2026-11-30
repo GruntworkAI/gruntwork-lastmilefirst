@@ -11,6 +11,7 @@ Usage:
     python scan_secrets.py --audit --github     # Audit all public GitHub repos
     python scan_secrets.py --audit --github --deep  # ...plus per-call checks per repo
     python scan_secrets.py --audit --propose    # Audit plus an itemized list of changes
+    python scan_secrets.py --audit --skip-pull-refs  # Audit without fetching pull request refs
     python scan_secrets.py --apply ID [ID ...]  # Apply exactly the named items, re-read
     python scan_secrets.py --install-hooks      # Install global pre-commit hook
     python scan_secrets.py --uninstall-hooks    # Remove pre-commit hook
@@ -127,6 +128,11 @@ Examples:
         help="With --audit: add an itemized list of setting changes (applies nothing)",
     )
     parser.add_argument(
+        "--skip-pull-refs",
+        action="store_true",
+        help="With --audit: do not fetch and scan a public repo's pull request refs",
+    )
+    parser.add_argument(
         "hook_args",
         nargs="*",
         help=argparse.SUPPRESS,  # With --pre-push: the remote name and URL git passes the hook
@@ -180,7 +186,7 @@ Examples:
             print(audit_github_account(deep=args.deep))
         else:
             from repo_auditor import audit_repo
-            print(audit_repo(propose=args.propose))
+            print(audit_repo(propose=args.propose, skip_pull_refs=args.skip_pull_refs))
         return 0
 
     if args.pre_commit:

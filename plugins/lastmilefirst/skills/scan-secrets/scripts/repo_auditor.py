@@ -7,6 +7,7 @@ Checks:
   closes the gap (ensure_gitignore_patterns, the gitignore-patterns item)
 - Dangerous committed files detection
 - Repo visibility via gh CLI
+- Pull request refs of a public repo (scanner.scan_pull_refs)
 - Full GitHub account audit (public repo inventory)
 """
 from __future__ import annotations
@@ -345,12 +346,54 @@ def describe_local_apply(results: List[Dict[str, Any]], repo_path: Optional[Path
     return "\n".join(lines)
 
 
-def audit_repo(repo_path: Optional[Path] = None, propose: bool = False) -> str:
+def _load_scanner():
+    """The scanner module, or None if it cannot load."""
+    try:
+        import scanner
+        return scanner
+    except Exception:
+        return None
+
+
+def _pull_refs_block(cwd: Path, posture, skip: bool) -> str:
+    """Section 4: the pull request refs check, for a public repo only.
+
+    GitHub's answer decides visibility; the declared visibility is used when
+    GitHub gives none. Fetching and scanning happen in scanner.scan_pull_refs.
+    """
+    scanner = _load_scanner()
+    if scanner is None:
+        return "Pull request refs: not checked (scanner unavailable)"
+    if skip:
+        return scanner.describe_pull_refs({"status": "skipped"})
+    visibility = (posture or {}).get("visibility")
+    if visibility is None:
+        try:
+            visibility = scanner.declared_visibility(cwd)
+        except Exception:
+            visibility = None
+    if visibility is None:
+        return scanner.describe_pull_refs({"status": "visibility-unknown"})
+    if str(visibility).upper() != "PUBLIC":
+        return scanner.describe_pull_refs({"status": "not-public"})
+    try:
+        result = scanner.scan_pull_refs(cwd)
+    except Exception as exc:  # the audit is a report; one failed check must not end it
+        return f"Pull request refs: check failed ({type(exc).__name__}: {exc})"
+    return scanner.describe_pull_refs(result)
+
+
+def audit_repo(repo_path: Optional[Path] = None, propose: bool = False,
+               skip_pull_refs: bool = False) -> str:
     """Run full audit on a single repo. Returns formatted report.
 
     `propose` adds the itemized delta from github_protections.propose()
     and the local items from propose_local(); it reads only, and nothing
     is written without --apply.
+
+    In a public repo, section 4 fetches the pull request refs and scans the
+    commits only they keep (scanner.scan_pull_refs); `skip_pull_refs`
+    leaves it out.
     """
     cwd = repo_path or Path.cwd()
     lines = [f"Audit: {cwd.name}", "=" * 50]
@@ -412,6 +455,10 @@ def audit_repo(repo_path: Optional[Path] = None, propose: bool = False) -> str:
         )
     else:
         lines.append("\nNo dangerous files found in git history.")
+
+    # 4. Pull request refs (public repos only; fetches, so never in a hook)
+    lines.append("")
+    lines.append(_pull_refs_block(cwd, posture, skip_pull_refs))
 
     return "\n".join(lines)
 
