@@ -40,6 +40,7 @@ Examples:
     python scan_secrets.py --audit --github   # List all public repos
     python scan_secrets.py --audit --propose  # Itemized changes, nothing applied
     python scan_secrets.py --apply wiki-off   # Apply one named item, then re-read
+    python scan_secrets.py --apply gitignore-patterns  # Add the secret-file ignore patterns
     python scan_secrets.py --install-hooks    # Install pre-commit hook
     python scan_secrets.py --list-formats     # Show format rules
         """,
@@ -74,8 +75,9 @@ Examples:
         nargs="*",
         metavar="ID",
         default=None,
-        help="Apply exactly the named GitHub setting items (ids from --audit --propose),"
-             " then re-read each. No ids: print the proposal and apply nothing",
+        help="Apply exactly the named items (ids from --audit --propose): GitHub settings"
+             " and local ones such as gitignore-patterns, then re-read each."
+             " No ids: print the proposals and apply nothing",
     )
     mode.add_argument(
         "--install-hooks",

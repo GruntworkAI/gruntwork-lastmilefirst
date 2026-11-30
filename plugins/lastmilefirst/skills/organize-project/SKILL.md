@@ -62,6 +62,7 @@ root/
 5. **Migrates** technical debt files to `.claude/debt/`
 6. **Archives** old files (>30 days) to `.claude/archive/YYYY-MM/`
 7. **Creates symlinks** for backwards compatibility when migrating legacy directories
+8. **Adds** the secret-file ignore patterns to `.gitignore` in a git repo, the same block `/run-scan-secrets --apply gitignore-patterns` writes; a tracked file that matches is reported, not untracked
 
 ## When to Use
 

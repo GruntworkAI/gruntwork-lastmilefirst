@@ -7,6 +7,7 @@ Establishes consistent project structure:
 - .claude/work/ for working artifacts (todos, plans, sessions)
 - .claude/debt/ for technical debt tracking
 - .claude/archive/ for old files
+- .gitignore secret-file patterns, in a git repo
 
 Always shows what will happen and asks for confirmation before any changes.
 """
@@ -29,6 +30,9 @@ _HOOKS_SCRIPTS = Path(__file__).resolve().parents[3] / "hooks" / "scripts"
 if str(_HOOKS_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_HOOKS_SCRIPTS))
 from project_layout import CLAUDE_SUBDIRS  # noqa: E402
+
+# scan-secrets owns the secret-file ignore patterns and their writer.
+_SCAN_SECRETS_SCRIPTS = Path(__file__).resolve().parents[2] / "scan-secrets" / "scripts"
 
 # Legacy directories that should be migrated with symlinks
 LEGACY_DIRS = {
@@ -406,6 +410,50 @@ def create_structure(project_root: Path, missing_dirs: list) -> None:
         print(f"  ✓ {dir_path}/")
 
 
+def _load_repo_auditor():
+    """scan-secrets' repo_auditor, or None if it cannot load (soft failure)."""
+    try:
+        if str(_SCAN_SECRETS_SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(_SCAN_SECRETS_SCRIPTS))
+        import repo_auditor  # type: ignore
+        return repo_auditor
+    except Exception:
+        return None
+
+
+def ensure_gitignore(project_root: Path, dry_run: bool, act: bool) -> None:
+    """Add the secret-file ignore patterns to .gitignore in a git repo.
+
+    Gated like directory creation: dry run reports, --organize/--yes/--all
+    writes, otherwise a hint. Not a git repo: nothing is printed or written.
+    """
+    if not (project_root / ".git").exists():
+        return
+    auditor = _load_repo_auditor()
+    if auditor is None:
+        print("\n  .gitignore: skipped (scan-secrets repo_auditor could not load)")
+        return
+    write = act and not dry_run
+    try:
+        result = auditor.ensure_gitignore_patterns(project_root, write=write)
+    except OSError as exc:
+        print(f"\n  .gitignore: could not be written ({exc})")
+        return
+    missing = result["missing_before"]
+    if dry_run:
+        if missing:
+            print(f"\n  • Add {len(missing)} .gitignore patterns (secret-file types)")
+    elif not act:
+        if missing:
+            print(f"\n  Run again with --organize to add {len(missing)} .gitignore patterns.")
+    elif result["written"]:
+        print(f"\n  ✓ .gitignore ({len(result['written'])} patterns added)")
+    else:
+        print("\n  ✓ .gitignore (all patterns present)")
+    for line in auditor.tracked_match_lines(result["tracked_matches"], indent="    "):
+        print(line)
+
+
 def migrate_legacy_directory(project_root: Path, name: str, src: Path, target: str) -> int:
     """Move legacy directory contents to target and create symlink."""
     target_path = project_root / target
@@ -539,6 +587,9 @@ def main():
         # still have to be said. A file deliberately left alone and a file never
         # noticed look identical from the outside.
         show_held_docs(scattered)
+
+    # Secret-file ignore patterns, under the same gating as the directories.
+    ensure_gitignore(project_root, dry_run, should_act(args, "organize"))
 
     # Phase 2: Archive old files
     candidates, protected = find_archive_candidates(project_root)

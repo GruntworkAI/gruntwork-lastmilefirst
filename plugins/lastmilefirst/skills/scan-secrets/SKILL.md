@@ -29,7 +29,7 @@ gitleaks version && gh auth status && python3 --version
 | `/run-scan-secrets --audit` | Audit current repo | .gitignore gaps, dangerous files, visibility check |
 | `/run-scan-secrets --audit --github` | Audit GitHub account | List all public repos, flag suspicious names |
 | `/run-scan-secrets --audit --github --deep` | Audit GitHub account, per repo | Adds the per-call checks on every listed repo (about eight API calls per repo) |
-| `/run-scan-secrets --audit --propose` | Audit plus proposed changes | Itemized list of setting changes with a consequence each; applies nothing |
+| `/run-scan-secrets --audit --propose` | Audit plus proposed changes | Itemized list of GitHub setting changes and local changes (such as `.gitignore` patterns) with a consequence each; applies nothing |
 | `/run-scan-secrets --apply <id> [<id>...]` | Apply named changes | Fresh audit, applies exactly the named items, re-reads, prints before and after |
 | `/run-scan-secrets --install-hooks` | Install hooks | Global pre-commit and pre-push hooks via core.hooksPath |
 | `/run-scan-secrets --uninstall-hooks` | Remove hooks | Remove both hooks and restore the previous hook config |
@@ -84,8 +84,8 @@ Checks a single repo for:
 - **Visibility**: Public vs private (via gh CLI)
 - **GitHub protections**: whether GitHub's own secret scanning and push protection are enabled
 - **Per-call checks**: rulesets on the default branch and release tags, Dependabot alerts, Actions policy, workflow token, webhooks, deploy keys (see the posture section below)
-- **.gitignore coverage**: Checks for required patterns (.env, *.pem, *.key, *.tfstate, etc.)
-- **Dangerous committed files**: Searches git history for files that should never be committed
+- **.gitignore coverage**: Checks for the 14 secret-file patterns: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.tfstate`, `*.tfstate.*`, `terraform.tfvars`, `terraform.tfvars.*`, `*.credentials`, `credentials.json`, `service-account*.json`. `--apply gitignore-patterns` adds the missing ones.
+- **Dangerous committed files**: Searches git history for files matching the same 14 patterns at any depth. Placeholder files whose name ends in `.example`, `.sample`, or `.template` (e.g. `.env.example`) are committed on purpose and never listed
 
 **Run:**
 ```bash
@@ -326,6 +326,8 @@ Any other non-2xx reads as **unknown** and prints one line saying so, never a fi
 
 `--audit --propose` adds an itemized list after the per-call block. Each item has an id, the setting, the current value, the value it would take, the reason, and the consequence. Items already in place are left out. Nothing is written.
 
+Some items change this checkout rather than GitHub. They print in their own block, headed "Local proposal (this checkout; nothing is applied without --apply <id>):", and need no GitHub access, no remote, and no admin rights, so a repo with no remote still gets them. `--apply` takes both kinds of id in one call; every id is checked before anything is written, GitHub items are applied first, then local ones, and local results print in the same before and after form.
+
 `--apply <id> [<id>...]` runs a fresh audit, applies exactly the named items, re-reads each one through the same GET the audit uses, and prints before and after. An unknown id is an error and nothing is applied. `--apply` with no ids prints the proposal and applies nothing. Applying an item that is already in place is a no-op that says "already set". A repo your account does not administer gets no proposal and nothing is applied. None of this runs at session start.
 
 **Default items** (the baseline; none changes who can push or merge):
@@ -339,6 +341,7 @@ Any other non-2xx reads as **unknown** and prints one line saying so, never a fi
 | `actions-selected` | Allowed actions `selected`, GitHub-owned and verified allowed (existing patterns kept) | Workflows using an action outside that set stop running until it is allowed |
 | `delete-branch-on-merge` | `delete_branch_on_merge: true` | Head branches are deleted after merge (restorable) |
 | `wiki-off` | `has_wiki: false` | Wiki tab hidden; content is kept |
+| `gitignore-patterns` (local) | Appends the missing secret-file patterns to `.gitignore` under one comment line, creating the file if needed | When `.env.*` is written, `!.env.example` follows it so the placeholder stays committable. A file git already tracks that matches is reported with the `git rm --cached` command, not untracked; check its history too |
 
 **Consider items** (change who can push or merge, or how; applied only when named, never part of the default set):
 
