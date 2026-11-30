@@ -3,27 +3,32 @@
 Repository auditing for secret hygiene.
 
 Checks:
-- .gitignore gap analysis against required patterns
+- .gitignore gap analysis against required patterns, and the writer that
+  closes the gap (ensure_gitignore_patterns, the gitignore-patterns item)
 - Dangerous committed files detection
 - Repo visibility via gh CLI
 - Full GitHub account audit (public repo inventory)
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-# Required .gitignore patterns for secret hygiene
-REQUIRED_GITIGNORE_PATTERNS = [
+# File types that hold credentials. One list, two uses: every pattern must be
+# in .gitignore (check_gitignore, ensure_gitignore_patterns), and git history
+# is searched for each (check_dangerous_committed_files).
+SECRET_FILE_PATTERNS = [
     ".env",
     ".env.*",
     "*.pem",
     "*.key",
     "*.p12",
     "*.pfx",
+    "*.keystore",
     "*.tfstate",
     "*.tfstate.*",
     "terraform.tfvars",
@@ -33,18 +38,13 @@ REQUIRED_GITIGNORE_PATTERNS = [
     "service-account*.json",
 ]
 
-# File patterns that should never be committed
-DANGEROUS_FILE_PATTERNS = [
-    ".env",
-    "*.pem",
-    "*.key",
-    "*.p12",
-    "*.pfx",
-    "terraform.tfstate",
-    "credentials.json",
-    "service-account*.json",
-    "*.keystore",
-]
+# The two names the list had before it was unified, kept as aliases for one
+# release so code that imports them keeps working.
+REQUIRED_GITIGNORE_PATTERNS = SECRET_FILE_PATTERNS
+DANGEROUS_FILE_PATTERNS = SECRET_FILE_PATTERNS
+
+# The comment line ensure_gitignore_patterns() writes above the block it appends.
+GITIGNORE_BLOCK_HEADER = "# Secret-bearing file types (lastmilefirst scan-secrets)"
 
 # Repo name patterns that suggest private content
 SUSPICIOUS_PUBLIC_NAMES = [
@@ -68,20 +68,97 @@ def check_gitignore(repo_path: Optional[Path] = None) -> Tuple[List[str], List[s
     """
     path = (repo_path or Path.cwd()) / ".gitignore"
     if not path.exists():
-        return REQUIRED_GITIGNORE_PATTERNS.copy(), []
+        return list(SECRET_FILE_PATTERNS), []
 
     content = path.read_text(encoding="utf-8")
     lines = {line.strip() for line in content.splitlines() if line.strip() and not line.startswith("#")}
 
     missing = []
     present = []
-    for pattern in REQUIRED_GITIGNORE_PATTERNS:
+    for pattern in SECRET_FILE_PATTERNS:
         if pattern in lines:
             present.append(pattern)
         else:
             missing.append(pattern)
 
     return missing, present
+
+
+def _tracked_files(repo_path: Path) -> List[str]:
+    """Paths git tracks in this checkout; empty outside a git repo."""
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            cwd=str(repo_path),
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return []
+    if result.returncode != 0:
+        return []
+    return [f for f in result.stdout.split("\0") if f]
+
+
+def _matches(pattern: str, path: str) -> bool:
+    """gitignore-style match for the patterns in SECRET_FILE_PATTERNS.
+
+    A pattern with no slash matches the file name at any depth (the way
+    .gitignore reads it); one with a slash matches the whole path.
+    """
+    if "/" in pattern:
+        return fnmatch.fnmatchcase(path, pattern)
+    return fnmatch.fnmatchcase(path.rsplit("/", 1)[-1], pattern)
+
+
+def ensure_gitignore_patterns(repo_path: Optional[Path] = None, write: bool = True) -> Dict[str, Any]:
+    """Append the missing SECRET_FILE_PATTERNS to .gitignore as one block.
+
+    Creates .gitignore when absent. Idempotent: with nothing missing it
+    writes nothing. `write=False` is the dry run and touches nothing.
+
+    Tracked files that match a pattern about to be added are returned in
+    `tracked_matches`, never hidden: an ignore pattern does not untrack a
+    file git already tracks, so the caller must report them.
+
+    Returns {missing_before, written, present_after, tracked_matches, path}.
+    """
+    root = repo_path or Path.cwd()
+    path = root / ".gitignore"
+    missing, present = check_gitignore(root)
+
+    tracked = _tracked_files(root) if missing else []
+    tracked_matches = sorted({f for f in tracked for p in missing if _matches(p, f)})
+
+    written: List[str] = []
+    if missing and write:
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        prefix = ""
+        if existing:
+            prefix = "\n" if existing.endswith("\n") else "\n\n"
+        block = prefix + GITIGNORE_BLOCK_HEADER + "\n" + "".join(f"{p}\n" for p in missing)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(block)
+        written = list(missing)
+        _missing_after, present = check_gitignore(root)
+
+    return {
+        "missing_before": missing,
+        "written": written,
+        "present_after": present,
+        "tracked_matches": tracked_matches,
+        "path": path,
+    }
+
+
+def tracked_match_lines(paths: List[str], indent: str = "  ") -> List[str]:
+    """One line per tracked file that a newly added pattern matches."""
+    return [
+        f"{indent}{p}: already tracked; the pattern does not untrack it."
+        f" Remove with `git rm --cached {p}` and check history."
+        for p in paths
+    ]
 
 
 def check_dangerous_committed_files(repo_path: Optional[Path] = None) -> List[str]:
@@ -92,7 +169,7 @@ def check_dangerous_committed_files(repo_path: Optional[Path] = None) -> List[st
     cwd = str(repo_path) if repo_path else None
     dangerous = []
 
-    for pattern in DANGEROUS_FILE_PATTERNS:
+    for pattern in SECRET_FILE_PATTERNS:
         try:
             result = subprocess.run(
                 ["git", "log", "--all", "--name-only", "--pretty=format:", "--", pattern],
@@ -139,11 +216,107 @@ def _describe_posture(posture) -> str:
     return gp.describe(posture) if gp else ""
 
 
+# ---------------------------------------------------------------------------
+# Local proposal items: changes to this checkout rather than to GitHub.
+#
+# Same item shape as github_protections._item() and the same apply outcomes,
+# but a separate layer: they need no GitHub access, no remote, and no admin
+# rights, and github_protections.propose() stays GitHub-only.
+# ---------------------------------------------------------------------------
+
+LOCAL_ITEM_IDS = ("gitignore-patterns",)
+
+_LOCAL_HEADER = "Local proposal (this checkout; nothing is applied without --apply <id>):"
+
+
+def _gitignore_current(present: List[str]) -> str:
+    return f"{len(present)}/{len(SECRET_FILE_PATTERNS)} present"
+
+
+def propose_local(cwd: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Every local item, including those already in place (`in_place`).
+
+    Unlike github_protections.propose(), items in place are returned so
+    apply can report "already set"; describe_local_proposal() hides them.
+    """
+    root = cwd or Path.cwd()
+    missing, present = check_gitignore(root)
+    return [{
+        "id": "gitignore-patterns",
+        "group": "default",
+        "setting": ".gitignore secret-file patterns",
+        "current": _gitignore_current(present),
+        "proposed": f"{len(SECRET_FILE_PATTERNS)}/{len(SECRET_FILE_PATTERNS)}",
+        "reason": "files of these kinds hold credentials and are never meant to be staged",
+        "consequence": "appends the missing patterns under one comment line; a tracked file"
+                       " that matches is reported, not untracked",
+        "in_place": not missing,
+        "unreadable": None,
+    }]
+
+
+def describe_local_proposal(items: List[Dict[str, Any]]) -> str:
+    lines = [_LOCAL_HEADER, "", "  Default:"]
+    chosen = [i for i in items if not i["in_place"]]
+    if not chosen:
+        lines.append("    (none; already in place)")
+    for i in chosen:
+        lines.append(f"    {i['id']}: {i['setting']}: {i['current']} -> {i['proposed']}")
+        lines.append(f"      why: {i['reason']}")
+        lines.append(f"      consequence: {i['consequence']}")
+    return "\n".join(lines)
+
+
+def apply_local(ids: List[str], repo_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Apply the named local items in LOCAL_ITEM_IDS order.
+
+    Each result is {id, outcome, before, after, message}, outcome one of
+    "applied", "already set", "not applied", as in github_protections.apply().
+    The caller validates ids first.
+    """
+    root = repo_path or Path.cwd()
+    results = []
+    for item_id in [i for i in LOCAL_ITEM_IDS if i in ids]:
+        item = {i["id"]: i for i in propose_local(root)}[item_id]
+        before = item["current"]
+        if item["in_place"]:
+            results.append({"id": item_id, "outcome": "already set", "before": before,
+                            "after": before, "message": "already set; no change made"})
+            continue
+        try:
+            done = ensure_gitignore_patterns(root, write=True)
+        except OSError as exc:
+            results.append({"id": item_id, "outcome": "not applied", "before": before,
+                            "after": before,
+                            "message": f"could not write {root / '.gitignore'}: {exc}"})
+            continue
+        after = _gitignore_current(check_gitignore(root)[1])
+        message = f"appended {len(done['written'])} pattern(s) to {done['path']}"
+        if done["tracked_matches"]:
+            message += "\n" + "\n".join(tracked_match_lines(done["tracked_matches"], indent=""))
+        results.append({"id": item_id, "outcome": "applied", "before": before,
+                        "after": after, "message": message})
+    return results
+
+
+def describe_local_apply(results: List[Dict[str, Any]], repo_path: Optional[Path] = None) -> str:
+    root = repo_path or Path.cwd()
+    lines = [f"Apply to this checkout ({root}):"]
+    for r in results:
+        lines.append(f"  {r['id']}: {r['outcome']}")
+        lines.append(f"    before: {r['before']}")
+        lines.append(f"    after:  {r['after']}")
+        for message_line in r["message"].splitlines():
+            lines.append(f"    {message_line}")
+    return "\n".join(lines)
+
+
 def audit_repo(repo_path: Optional[Path] = None, propose: bool = False) -> str:
     """Run full audit on a single repo. Returns formatted report.
 
-    `propose` adds the itemized delta from github_protections.propose();
-    it reads only, and nothing is written without --apply.
+    `propose` adds the itemized delta from github_protections.propose()
+    and the local items from propose_local(); it reads only, and nothing
+    is written without --apply.
     """
     cwd = repo_path or Path.cwd()
     lines = [f"Audit: {cwd.name}", "=" * 50]
@@ -176,11 +349,17 @@ def audit_repo(repo_path: Optional[Path] = None, propose: bool = False) -> str:
                 lines.append("")
                 lines.append(gp.describe_proposal(audit, gp.propose(audit)))
 
+    # Local items need no GitHub answer, so they print even when the repo
+    # has no remote or the GitHub proposal could not be built.
+    if propose:
+        lines.append("")
+        lines.append(describe_local_proposal(propose_local(cwd)))
+
     # 2. .gitignore gaps
     missing, present = check_gitignore(cwd)
-    lines.append(f"\n.gitignore coverage: {len(present)}/{len(REQUIRED_GITIGNORE_PATTERNS)} required patterns")
+    lines.append(f"\n.gitignore coverage: {len(present)}/{len(SECRET_FILE_PATTERNS)} required patterns")
     if missing:
-        lines.append("  Missing patterns (add these to .gitignore):")
+        lines.append("  Missing patterns (add these to .gitignore, or run --apply gitignore-patterns):")
         for p in missing:
             lines.append(f"    - {p}")
     else:
@@ -204,16 +383,52 @@ def audit_repo(repo_path: Optional[Path] = None, propose: bool = False) -> str:
 
 
 def apply_to_repo(ids: List[str], repo_path: Optional[Path] = None) -> Tuple[int, str]:
-    """--apply: a fresh audit, then exactly the named items. Returns
-    (exit_code, report). Unknown ids write nothing and exit 2."""
+    """--apply: exactly the named items, GitHub ones first, then local ones.
+
+    Every id is checked against the GitHub and local ids before anything is
+    written; an unknown id writes nothing and exits 2. No ids prints both
+    proposals and writes nothing. A local id alone needs no GitHub access.
+    Returns (exit_code, report).
+    """
+    root = repo_path or Path.cwd()
+    ids = list(ids or [])
     gp = _load_github_protections()
-    if gp is None:
+    github_ids = tuple(gp.ITEM_IDS) if gp is not None else ()
+    known = github_ids + LOCAL_ITEM_IDS
+
+    if gp is None and any(i not in LOCAL_ITEM_IDS for i in ids):
         return 1, "Apply: github_protections unavailable; nothing applied."
-    outcome = gp.apply(None, ids, repo_path=repo_path or Path.cwd())
-    code = 2 if outcome.get("error") else 0
-    if any(r["outcome"] == "not applied" for r in outcome.get("results") or []):
-        code = 1
-    return code, gp.describe_apply(outcome)
+    unknown = [i for i in ids if i not in known]
+    if unknown:
+        return 2, (f"Apply: unknown item id(s): {', '.join(unknown)}; nothing applied."
+                   f" Known ids: {', '.join(known)}")
+
+    if not ids:
+        if gp is not None:
+            github_part = gp.describe_apply(gp.apply(None, [], repo_path=root))
+        else:
+            github_part = "Apply: no item ids given; nothing applied."
+        return 0, github_part + "\n\n" + describe_local_proposal(propose_local(root))
+
+    code = 0
+    sections = []
+    gh_ids = [i for i in ids if i in github_ids]
+    if gh_ids:
+        outcome = gp.apply(None, gh_ids, repo_path=root)
+        if outcome.get("error"):
+            code = 2
+        if any(r["outcome"] == "not applied" for r in outcome.get("results") or []):
+            code = max(code, 1)
+        sections.append(gp.describe_apply(outcome))
+
+    local_ids = [i for i in ids if i in LOCAL_ITEM_IDS]
+    if local_ids:
+        results = apply_local(local_ids, root)
+        if code == 0 and any(r["outcome"] == "not applied" for r in results):
+            code = 1
+        sections.append(describe_local_apply(results, root))
+
+    return code, "\n\n".join(sections)
 
 
 def _deep_progress(i: int, total: int, repo: str) -> None:

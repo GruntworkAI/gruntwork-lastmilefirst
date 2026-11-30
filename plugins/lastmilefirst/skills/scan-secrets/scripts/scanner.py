@@ -1446,7 +1446,8 @@ def _hygiene_warnings(repo_path: Optional[Path]) -> List[str]:
         missing, _present = auditor.check_gitignore(repo_path)
         if missing:
             lines.append(f"WARNING: .gitignore is missing {len(missing)} required "
-                         f"pattern(s): {', '.join(missing)}")
+                         f"pattern(s): {', '.join(missing)}; run "
+                         f"/run-scan-secrets --apply gitignore-patterns")
         dangerous = sorted(auditor.check_dangerous_committed_files(repo_path))
         if dangerous:
             shown = ", ".join(dangerous[:10])
