@@ -1697,6 +1697,283 @@ def scan_pushed(
         config_path.unlink(missing_ok=True)
 
 
+# --- Pull request refs (--audit, public repos only) ---------------------------
+#
+# GitHub serves `refs/pull/N/head` for every pull request a repo has had. A
+# clone does not fetch them, so the history scan never sees their commits, and
+# a history rewrite that removes text from every branch leaves it reachable
+# through them. Only the host's support can delete them. scan_pull_refs
+# fetches them into a namespace of its own, scans the commits only they keep
+# alive, and removes the namespace again on every path.
+
+PULL_REFS_NAMESPACE = "refs/lmf-audit/"
+PULL_REFS_TICKET_KEY = "lastmilefirst.pull-refs-ticket"
+_PULL_REFS_DEST = PULL_REFS_NAMESPACE + "pull/"
+_REMOTE_HEADS_DEST = PULL_REFS_NAMESPACE + "heads/"
+_REMOTE_TAGS_DEST = PULL_REFS_NAMESPACE + "tags/"
+PULL_REFS_FETCH_TIMEOUT = 300
+# The exclusion is the remote's own branches and tags, fetched into the
+# namespace beside the pull heads, never the clone's refs: a clone can hold
+# branches, remote-tracking refs or tags the host no longer serves, and they
+# must not hide a commit the host serves only through a pull request ref.
+# The tokens hold no spaces (gitleaks splits --log-opts on spaces) and reach
+# git without a shell, so the globs are not expanded.
+NOT_ON_THE_REMOTE = f"--not --glob={_REMOTE_HEADS_DEST}* --glob={_REMOTE_TAGS_DEST}*"
+
+
+def _git_out(args: List[str], cwd: Optional[str], timeout: int = 60) -> Optional[str]:
+    """stdout of a git command, or None when it fails or cannot run."""
+    try:
+        result = subprocess.run(["git", *args], capture_output=True, text=True,
+                                timeout=timeout, cwd=cwd)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def _pick_pull_remote(cwd: Optional[str], remote: Optional[str]) -> Optional[Tuple[str, Optional[str]]]:
+    """(remote name, "owner/repo" or None) for the fetch.
+
+    `remote` is used as given. Otherwise the first remote whose URL reads as
+    GitHub, `origin` first. None when there is no such remote.
+    """
+    def url_of(name: str) -> Optional[str]:
+        out = _git_out(["remote", "get-url", name], cwd, timeout=10)
+        return out.strip() if out else None
+
+    if remote:
+        url = url_of(remote)
+        if url is None:
+            return None
+        return remote, github_repo_from_url(url)
+    names = (_git_out(["remote"], cwd, timeout=10) or "").split()
+    names.sort(key=lambda n: n != "origin")
+    for name in names:
+        repo = github_repo_from_url(url_of(name))
+        if repo:
+            return name, repo
+    return None
+
+
+def _audit_refs(cwd: Optional[str], prefix: str = PULL_REFS_NAMESPACE) -> List[Tuple[str, str]]:
+    """(refname, sha) for every ref under `prefix`."""
+    out = _git_out(["for-each-ref", "--format=%(refname) %(objectname)", prefix], cwd)
+    rows = []
+    for row in (out or "").splitlines():
+        parts = row.split()
+        if len(parts) == 2:
+            rows.append((parts[0], parts[1]))
+    return rows
+
+
+def _clear_audit_refs(cwd: Optional[str]) -> None:
+    """Delete every ref under PULL_REFS_NAMESPACE (a stale run's, or this run's)."""
+    for name, _sha in _audit_refs(cwd):
+        _git_out(["update-ref", "-d", name], cwd, timeout=10)
+
+
+_ZERO_COMMITS_SCANNED = re.compile(r"(?<!\d)0 commits scanned")
+_GIT_ERR_LINE = re.compile(r"\bERR\b.*\[git\]")
+
+
+def _git_walk_failed(stderr: Optional[str]) -> bool:
+    """True when gitleaks' log shows the git walk failed or scanned nothing.
+
+    With a git error under --log-opts, gitleaks 8.30.1 still exits 0 and
+    writes an empty report ("0 commits scanned"), so the report file alone
+    does not prove the scan ran. Called only when there are commits to scan.
+    """
+    text = stderr or ""
+    return bool(_ZERO_COMMITS_SCANNED.search(text)
+                or any(_GIT_ERR_LINE.search(line) for line in text.splitlines()))
+
+
+def pull_refs_ticket(repo_path: Optional[Path] = None) -> Optional[str]:
+    """The recorded support request (`lastmilefirst.pull-refs-ticket`), or None."""
+    out = _git_out(["config", "--local", "--get", PULL_REFS_TICKET_KEY],
+                   str(repo_path) if repo_path else None, timeout=10)
+    value = (out or "").strip()
+    return value or None
+
+
+def _pull_number(refname: str) -> Optional[int]:
+    """N from `refs/lmf-audit/pull/N` (the last path segment)."""
+    tail = refname.rsplit("/", 1)[-1]
+    return int(tail) if tail.isdigit() else None
+
+
+def scan_pull_refs(repo_path: Optional[Path] = None, remote: Optional[str] = None) -> Dict[str, Any]:
+    """Fetch the remote's pull request heads and scan the commits only they keep.
+
+    The heads land under refs/lmf-audit/pull/ for the length of the run and are
+    deleted in a `finally`, so the clone ends as it started. The `/merge` refs
+    are not fetched: their content is the head's plus the base's. gitleaks runs
+    with the merged config, redacted, over the commits on no branch or tag of
+    the remote (its heads and tags are fetched into the same namespace; the
+    clone's own refs take no part), under the PUBLIC policy (the caller runs this
+    only for a public repo).
+
+    Returns a dict: status (clean, findings, no-remote, fetch-failed, aborted),
+    remote, repo, refs, commits, elapsed, findings, by_pull ({number, commits,
+    rules} per pull request, by number), ticket, plus reason / exit / stderr
+    where they apply.
+    """
+    cwd = str(repo_path) if repo_path else None
+    started = time.monotonic()
+    result: Dict[str, Any] = {
+        "status": "clean", "remote": None, "repo": None, "refs": 0, "commits": 0,
+        "elapsed": 0.0, "findings": [], "by_pull": [], "ticket": pull_refs_ticket(repo_path),
+    }
+    picked = _pick_pull_remote(cwd, remote)
+    if picked is None:
+        result["status"] = "no-remote"
+        return result
+    result["remote"], result["repo"] = picked
+
+    config_path: Optional[Path] = None
+    try:
+        _clear_audit_refs(cwd)
+        try:
+            fetch = subprocess.run(
+                ["git", "fetch", "--no-tags", "--quiet", result["remote"],
+                 f"+refs/pull/*/head:{_PULL_REFS_DEST}*",
+                 f"+refs/heads/*:{_REMOTE_HEADS_DEST}*",
+                 f"+refs/tags/*:{_REMOTE_TAGS_DEST}*"],
+                capture_output=True, text=True, timeout=PULL_REFS_FETCH_TIMEOUT, cwd=cwd,
+            )
+            reason = None if fetch.returncode == 0 else (
+                fetch.stderr.strip() or f"git fetch exited {fetch.returncode}")
+        except subprocess.TimeoutExpired:
+            reason = f"git fetch timed out after {PULL_REFS_FETCH_TIMEOUT} s"
+        except (FileNotFoundError, OSError) as exc:
+            reason = str(exc)
+        if reason is not None:
+            result.update(status="fetch-failed", reason=reason)
+            return result
+
+        refs = _audit_refs(cwd, _PULL_REFS_DEST)
+        result["refs"] = len(refs)
+        extra_out = _git_out(["rev-list", f"--glob={_PULL_REFS_DEST}*",
+                              *NOT_ON_THE_REMOTE.split()], cwd, timeout=120)
+        if extra_out is None:
+            result.update(status="aborted", exit=None,
+                          stderr="git rev-list could not list the pull request commits")
+            return result
+        extra = [s for s in extra_out.split() if s]
+        result["commits"] = len(extra)
+        if not extra:
+            return result
+
+        err = _check_gitleaks(LOG_OPTS_MIN_GITLEAKS_VERSION, "the 'git --log-opts' flag")
+        if err:
+            result.update(status="aborted", exit=None, stderr=err)
+            return result
+
+        # gitleaks splits --log-opts on spaces; an empty token (a stray
+        # space) makes git fail, and gitleaks then exits 0 with an empty
+        # report. Join the sorted, unique tips with single spaces.
+        extra_set = set(extra)
+        tips = sorted({sha for _name, sha in refs if sha in extra_set and sha.strip()})
+        log_opts = " ".join(tips + NOT_ON_THE_REMOTE.split())
+        config_path = write_merged_config()
+        findings, code, stderr = _gitleaks_report(
+            ["git", "--log-opts", log_opts], "gitleaks-pullrefs-", config_path, cwd,
+            is_public=True)
+        if findings is None or _git_walk_failed(stderr):
+            result.update(status="aborted", exit=code, stderr=stderr)
+            return result
+        findings, _lines = apply_visibility_policy(findings, "PUBLIC")
+        result["findings"] = findings
+        if not findings:
+            return result
+
+        containing: Dict[str, List[int]] = {}
+        by_pull: Dict[int, Dict[str, set]] = {}
+        for finding in findings:
+            sha = str(finding.get("Commit") or "")
+            if sha not in containing:
+                out = _git_out(["for-each-ref", "--contains", sha, "--format=%(refname)",
+                                _PULL_REFS_DEST], cwd) if sha else None
+                containing[sha] = sorted(n for n in (_pull_number(r) for r in (out or "").split())
+                                         if n is not None)
+            for number in containing[sha]:
+                entry = by_pull.setdefault(number, {"commits": set(), "rules": set()})
+                if sha:
+                    entry["commits"].add(sha)
+                entry["rules"].add(str(finding.get("RuleID") or "unknown"))
+        result["by_pull"] = [
+            {"number": n, "commits": len(by_pull[n]["commits"]),
+             "rules": sorted(by_pull[n]["rules"])}
+            for n in sorted(by_pull)
+        ]
+        result["status"] = "findings"
+        return result
+    finally:
+        _clear_audit_refs(cwd)
+        if config_path is not None:
+            config_path.unlink(missing_ok=True)
+        result["elapsed"] = round(time.monotonic() - started, 1)
+
+
+def describe_pull_refs(result: Dict[str, Any]) -> str:
+    """The audit block for scan_pull_refs' result, or for a check not run.
+
+    Prints counts, pull request numbers and rule ids only: never a matched
+    term, a file path or a line, because the path of a rewritten commit can
+    itself carry the term.
+    """
+    status = result.get("status")
+    if status == "skipped":
+        return "Pull request refs: skipped (--skip-pull-refs)"
+    if status == "not-public":
+        return "Pull request refs: not checked (repo is not public)"
+    if status == "visibility-unknown":
+        return "Pull request refs: not checked (visibility could not be determined)"
+    if status == "no-remote":
+        return "Pull request refs: not checked (no GitHub remote)"
+    remote = result.get("remote") or "the remote"
+    if status == "fetch-failed":
+        return (f"Pull request refs: could not fetch from {remote} "
+                f"({result.get('reason') or 'unknown reason'}); not checked")
+
+    lines = [f"Pull request refs: {result.get('refs', 0)} pull request ref(s) fetched from "
+             f"{remote}, {result.get('commits', 0)} commit(s) on no branch or tag of the remote, "
+             f"{result.get('elapsed', 0)} s"]
+    if status == "aborted":
+        lines.append(f"  gitleaks did not complete (exit {result.get('exit')}); "
+                     "the pull request commits were not scanned.")
+        stderr = (result.get("stderr") or "").strip()
+        if stderr:
+            lines.append("  stderr: " + stderr.splitlines()[0])
+        return "\n".join(lines)
+    if status != "findings":
+        if result.get("commits"):
+            lines.append("  No findings in those commits.")
+        return "\n".join(lines)
+
+    lines.append("  These commits are served by the host through pull request refs. A push "
+                 "cannot change them; only a support request to the host removes them.")
+    for row in result.get("by_pull") or []:
+        lines.append(f"    #{row['number']}: {row['commits']} commit(s), "
+                     f"rules: {', '.join(row['rules'])}")
+    ticket = result.get("ticket")
+    if ticket:
+        lines.append(f"  Support request recorded: {ticket}. Findings remain until the host "
+                     "confirms the deletion; clear the record with "
+                     f"`git config --local --unset {PULL_REFS_TICKET_KEY}` after it does.")
+    else:
+        refs = ", ".join(f"refs/pull/{row['number']}/head" for row in result.get("by_pull") or [])
+        where = result.get("repo") or remote
+        lines.append("  Support request (fill in nothing else): Please delete the commits "
+                     f"reachable only from these pull request refs in {where}: {refs}. They "
+                     "are not reachable from any branch or tag of the repository.")
+        lines.append("  Once it is filed, record it so the audit stops asking: "
+                     f"git config --local {PULL_REFS_TICKET_KEY} \"<date or reference>\"")
+    return "\n".join(lines)
+
+
 def _load_workspace_loader():
     """The workspace layout loader from hooks/scripts, or None if it cannot load.
 

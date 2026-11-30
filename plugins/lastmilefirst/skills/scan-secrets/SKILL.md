@@ -29,6 +29,7 @@ gitleaks version && gh auth status && python3 --version
 | `/run-scan-secrets --audit` | Audit current repo | .gitignore gaps, dangerous files, visibility check |
 | `/run-scan-secrets --audit --github` | Audit GitHub account | List all public repos, flag suspicious names |
 | `/run-scan-secrets --audit --github --deep` | Audit GitHub account, per repo | Adds the per-call checks on every listed repo (about eight API calls per repo) |
+| `/run-scan-secrets --audit --skip-pull-refs` | Audit without the pull request check | The same audit, without fetching a public repo's pull request refs |
 | `/run-scan-secrets --audit --propose` | Audit plus proposed changes | Itemized list of GitHub setting changes and local changes (such as `.gitignore` patterns) with a consequence each; applies nothing |
 | `/run-scan-secrets --apply <id> [<id>...]` | Apply named changes | Fresh audit, applies exactly the named items, re-reads, prints before and after |
 | `/run-scan-secrets --install-hooks` | Install hooks | Global pre-commit and pre-push hooks via core.hooksPath |
@@ -86,11 +87,27 @@ Checks a single repo for:
 - **Per-call checks**: rulesets on the default branch and release tags, Dependabot alerts, Actions policy, workflow token, webhooks, deploy keys (see the posture section below)
 - **.gitignore coverage**: Checks for the 14 secret-file patterns: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.tfstate`, `*.tfstate.*`, `terraform.tfvars`, `terraform.tfvars.*`, `*.credentials`, `credentials.json`, `service-account*.json`. `--apply gitignore-patterns` adds the missing ones.
 - **Dangerous committed files**: Searches git history for files matching the same 14 patterns at any depth. Placeholder files whose name ends in `.example`, `.sample`, or `.template` (e.g. `.env.example`) are committed on purpose and never listed
+- **Pull request refs** (public repos only): the commits GitHub still serves through old pull requests, scanned for secrets (see below)
 
 **Run:**
 ```bash
 python3 ${SKILL_DIR}/scripts/scan_secrets.py --audit
+python3 ${SKILL_DIR}/scripts/scan_secrets.py --audit --skip-pull-refs   # without the pull request check
 ```
+
+### Pull request refs
+
+GitHub keeps a copy of every pull request's commits (a ref named `refs/pull/<number>/head`), and a clone does not download them. So a scan of the clone never sees those commits, and rewriting history to remove a secret from every branch does not remove it from them. A push cannot change them; only GitHub Support can delete them.
+
+In a public repo, `--audit` fetches these copies, along with the repository's own branches and tags on GitHub, into a temporary place (`refs/lmf-audit/`), scans only the commits that no branch or tag of the remote holds, and deletes the temporary copies again, so the clone ends as it started, even when the check fails. GitHub's branches and tags are the reference rather than the clone's, because a clone can hold branches or tags GitHub no longer serves, and those must not hide anything. It never runs in the hooks, in `--all`, or at session start, because it downloads and can be slow. A private or internal repo prints "not checked (repo is not public)" and fetches nothing; unknown visibility prints "not checked (visibility could not be determined)".
+
+The block starts with a counts line: how many pull request refs were fetched, how many commits are on no branch or tag of the remote, and the seconds taken. When something is found, it lists each pull request by number with its commit count and the rule ids that fired. It never prints the matched text, a file path or a line, because the file name of a rewritten commit can itself carry the term. Then it prints the text of a support request to send to GitHub, naming only the refs, and the command to record the request once filed:
+
+```bash
+git config --local lastmilefirst.pull-refs-ticket "<date or reference>"
+```
+
+With a request recorded, the rows still print (GitHub still serves those commits) and the request text is replaced by a line saying it was recorded. Clear the record with `git config --local --unset lastmilefirst.pull-refs-ticket` after GitHub confirms the deletion. `--skip-pull-refs` leaves the check out. The audit's exit code stays 0 either way.
 
 ### `--audit --github`: GitHub Account Audit
 
