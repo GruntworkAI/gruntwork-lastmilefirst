@@ -4,11 +4,14 @@ The writer must never hide a tracked file. An ignore pattern does not untrack
 a file git already tracks, so every tracked match comes back to the caller.
 """
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 import repo_auditor as ra
+
+_ORGANIZE_SCRIPTS = Path(__file__).resolve().parents[2] / "organize-project" / "scripts"
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -199,3 +202,43 @@ def test_no_ids_prints_local_proposal_and_writes_nothing(git_repo, monkeypatch):
     assert "Local proposal (this checkout" in report
     assert not (git_repo / ".gitignore").exists()
 
+
+# --- organize-project --------------------------------------------------------
+
+def _organize_project():
+    if str(_ORGANIZE_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_ORGANIZE_SCRIPTS))
+    import organize_project  # type: ignore
+    return organize_project
+
+
+def _run_organize(monkeypatch, path: Path, *flags: str) -> None:
+    op = _organize_project()
+    monkeypatch.setattr(sys, "argv", ["organize_project.py", str(path), *flags])
+    op.main()
+
+
+def test_organize_adds_block_in_git_repo(git_repo, monkeypatch, capsys):
+    (git_repo / ".gitignore").write_text("dist/\n")
+    _run_organize(monkeypatch, git_repo, "--yes")
+    text = (git_repo / ".gitignore").read_text()
+    assert text.startswith("dist/\n\n" + ra.GITIGNORE_BLOCK_HEADER)
+    assert ra.check_gitignore(git_repo)[0] == []
+    assert "✓ .gitignore (14 patterns added)" in capsys.readouterr().out
+
+    _run_organize(monkeypatch, git_repo, "--yes")
+    assert "✓ .gitignore (all patterns present)" in capsys.readouterr().out
+
+
+def test_organize_dry_run_writes_nothing(git_repo, monkeypatch, capsys):
+    _run_organize(monkeypatch, git_repo, "--dry-run")
+    assert not (git_repo / ".gitignore").exists()
+    assert "14 .gitignore patterns" in capsys.readouterr().out
+
+
+def test_organize_skips_non_git_dir(tmp_path, monkeypatch, capsys):
+    project = tmp_path.resolve() / "plain"
+    project.mkdir()
+    _run_organize(monkeypatch, project, "--yes")
+    assert not (project / ".gitignore").exists()
+    assert ".gitignore" not in capsys.readouterr().out
