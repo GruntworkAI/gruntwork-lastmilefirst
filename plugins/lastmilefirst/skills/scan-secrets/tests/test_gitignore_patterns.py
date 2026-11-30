@@ -58,6 +58,33 @@ def test_history_check_reads_the_unified_list(git_repo):
     assert "release.keystore" in ra.check_dangerous_committed_files(git_repo)
 
 
+
+def _commit_files(repo: Path, *paths: str) -> None:
+    for rel in paths:
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("placeholder\n")
+    _git(repo, "add", "-f", *paths)
+    _git(repo, "commit", "-q", "-m", "add files")
+
+
+def test_history_skips_placeholders_and_keeps_real_env(git_repo):
+    _commit_files(git_repo, ".env.example", ".env.sample", "terraform.tfvars.template", ".env")
+    found = ra.check_dangerous_committed_files(git_repo)
+    assert ".env" in found
+    assert ".env.example" not in found
+    assert ".env.sample" not in found
+    assert "terraform.tfvars.template" not in found
+
+
+def test_history_matches_at_any_depth(git_repo):
+    _commit_files(git_repo, "backend/.env", "backend/.env.example",
+                  "infra/live/terraform.tfstate")
+    found = ra.check_dangerous_committed_files(git_repo)
+    assert "backend/.env" in found
+    assert "infra/live/terraform.tfstate" in found
+    assert "backend/.env.example" not in found
+
 # --- ensure_gitignore_patterns ---------------------------------------------
 
 def test_creates_gitignore_when_absent(tmp_path):
@@ -118,6 +145,28 @@ def test_tracked_env_is_reported_and_pattern_still_written(git_repo):
     assert "already tracked; the pattern does not untrack it" in lines[0]
     assert "git rm --cached .env" in lines[0]
 
+
+
+def test_block_keeps_env_example_committable(tmp_path):
+    ra.ensure_gitignore_patterns(tmp_path)
+    lines = (tmp_path / ".gitignore").read_text().splitlines()
+    assert lines[lines.index(".env.*") + 1] == "!.env.example"
+    assert lines.count("!.env.example") == 1
+    assert ra.check_gitignore(tmp_path)[0] == []
+    assert "!.env.example" not in ra.SECRET_FILE_PATTERNS
+
+
+def test_no_negation_when_env_star_already_present(tmp_path):
+    (tmp_path / ".gitignore").write_text(".env.*\n")
+    result = ra.ensure_gitignore_patterns(tmp_path)
+    assert ".env.*" not in result["written"]
+    assert "!.env.example" not in (tmp_path / ".gitignore").read_text()
+
+
+def test_tracked_placeholder_is_not_a_match(git_repo):
+    _commit_files(git_repo, ".env.example", "backend/.env")
+    result = ra.ensure_gitignore_patterns(git_repo)
+    assert result["tracked_matches"] == ["backend/.env"]
 
 # --- the local proposal item -----------------------------------------------
 

@@ -46,6 +46,14 @@ DANGEROUS_FILE_PATTERNS = SECRET_FILE_PATTERNS
 # The comment line ensure_gitignore_patterns() writes above the block it appends.
 GITIGNORE_BLOCK_HEADER = "# Secret-bearing file types (lastmilefirst scan-secrets)"
 
+# Placeholder files are committed on purpose (.env.example and the like):
+# a final name with one of these suffixes is never a finding or a match.
+PLACEHOLDER_SUFFIXES = (".example", ".sample", ".template")
+
+# Written on the line after a pattern, only when that pattern is written, so
+# the placeholder stays committable. Not one of the required patterns.
+GITIGNORE_NEGATIONS = {".env.*": "!.env.example"}
+
 # Repo name patterns that suggest private content
 SUSPICIOUS_PUBLIC_NAMES = [
     "internal",
@@ -118,9 +126,13 @@ def ensure_gitignore_patterns(repo_path: Optional[Path] = None, write: bool = Tr
     Creates .gitignore when absent. Idempotent: with nothing missing it
     writes nothing. `write=False` is the dry run and touches nothing.
 
+    `.env.*` is followed by `!.env.example` (GITIGNORE_NEGATIONS) so the
+    placeholder stays committable.
+
     Tracked files that match a pattern about to be added are returned in
     `tracked_matches`, never hidden: an ignore pattern does not untrack a
-    file git already tracks, so the caller must report them.
+    file git already tracks, so the caller must report them. Placeholder
+    files are not matches.
 
     Returns {missing_before, written, present_after, tracked_matches, path}.
     """
@@ -129,7 +141,8 @@ def ensure_gitignore_patterns(repo_path: Optional[Path] = None, write: bool = Tr
     missing, present = check_gitignore(root)
 
     tracked = _tracked_files(root) if missing else []
-    tracked_matches = sorted({f for f in tracked for p in missing if _matches(p, f)})
+    tracked_matches = sorted({f for f in tracked for p in missing
+                              if _matches(p, f) and not _is_placeholder(f)})
 
     written: List[str] = []
     if missing and write:
@@ -137,7 +150,11 @@ def ensure_gitignore_patterns(repo_path: Optional[Path] = None, write: bool = Tr
         prefix = ""
         if existing:
             prefix = "\n" if existing.endswith("\n") else "\n\n"
-        block = prefix + GITIGNORE_BLOCK_HEADER + "\n" + "".join(f"{p}\n" for p in missing)
+        body = "".join(
+            f"{p}\n" + (f"{GITIGNORE_NEGATIONS[p]}\n" if p in GITIGNORE_NEGATIONS else "")
+            for p in missing
+        )
+        block = prefix + GITIGNORE_BLOCK_HEADER + "\n" + body
         with path.open("a", encoding="utf-8") as handle:
             handle.write(block)
         written = list(missing)
@@ -161,10 +178,26 @@ def tracked_match_lines(paths: List[str], indent: str = "  ") -> List[str]:
     ]
 
 
+def _is_placeholder(path: str) -> bool:
+    """True for a committed placeholder such as `.env.example`."""
+    return path.rsplit("/", 1)[-1].endswith(PLACEHOLDER_SUFFIXES)
+
+
+def _history_pathspec(pattern: str) -> str:
+    """A pathspec that matches `pattern` the way .gitignore does.
+
+    A plain pathspec only matches at the repo root, so a slash-free pattern
+    becomes `:(glob)**/<pattern>`, which matches at any depth. A pattern
+    with a slash stays as is.
+    """
+    return pattern if "/" in pattern else f":(glob)**/{pattern}"
+
+
 def check_dangerous_committed_files(repo_path: Optional[Path] = None) -> List[str]:
     """
     Check git history for files that should not have been committed.
-    Returns list of dangerous file paths found in history.
+    Returns list of dangerous file paths found in history, at any depth.
+    Placeholder files (PLACEHOLDER_SUFFIXES) are skipped.
     """
     cwd = str(repo_path) if repo_path else None
     dangerous = []
@@ -172,7 +205,8 @@ def check_dangerous_committed_files(repo_path: Optional[Path] = None) -> List[st
     for pattern in SECRET_FILE_PATTERNS:
         try:
             result = subprocess.run(
-                ["git", "log", "--all", "--name-only", "--pretty=format:", "--", pattern],
+                ["git", "log", "--all", "--name-only", "--pretty=format:", "--",
+                 _history_pathspec(pattern)],
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -180,7 +214,7 @@ def check_dangerous_committed_files(repo_path: Optional[Path] = None) -> List[st
             )
             if result.returncode == 0:
                 files = {f.strip() for f in result.stdout.strip().split("\n") if f.strip()}
-                dangerous.extend(sorted(files))
+                dangerous.extend(sorted(f for f in files if not _is_placeholder(f)))
         except (subprocess.TimeoutExpired, FileNotFoundError):
             continue
 
