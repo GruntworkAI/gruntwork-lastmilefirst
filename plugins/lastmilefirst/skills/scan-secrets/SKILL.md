@@ -85,7 +85,7 @@ Checks a single repo for:
 - **GitHub protections**: whether GitHub's own secret scanning and push protection are enabled
 - **Per-call checks**: rulesets on the default branch and release tags, Dependabot alerts, Actions policy, workflow token, webhooks, deploy keys (see the posture section below)
 - **.gitignore coverage**: Checks for the 14 secret-file patterns: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.tfstate`, `*.tfstate.*`, `terraform.tfvars`, `terraform.tfvars.*`, `*.credentials`, `credentials.json`, `service-account*.json`. `--apply gitignore-patterns` adds the missing ones.
-- **Dangerous committed files**: Searches git history for files matching the same 14 patterns
+- **Dangerous committed files**: Searches git history for files matching the same 14 patterns at any depth. Placeholder files whose name ends in `.example`, `.sample`, or `.template` (e.g. `.env.example`) are committed on purpose and never listed
 
 **Run:**
 ```bash
@@ -341,7 +341,7 @@ Some items change this checkout rather than GitHub. They print in their own bloc
 | `actions-selected` | Allowed actions `selected`, GitHub-owned and verified allowed (existing patterns kept) | Workflows using an action outside that set stop running until it is allowed |
 | `delete-branch-on-merge` | `delete_branch_on_merge: true` | Head branches are deleted after merge (restorable) |
 | `wiki-off` | `has_wiki: false` | Wiki tab hidden; content is kept |
-| `gitignore-patterns` (local) | Appends the missing secret-file patterns to `.gitignore` under one comment line, creating the file if needed | A file git already tracks that matches is reported with the `git rm --cached` command, not untracked; check its history too |
+| `gitignore-patterns` (local) | Appends the missing secret-file patterns to `.gitignore` under one comment line, creating the file if needed | When `.env.*` is written, `!.env.example` follows it so the placeholder stays committable. A file git already tracks that matches is reported with the `git rm --cached` command, not untracked; check its history too |
 
 **Consider items** (change who can push or merge, or how; applied only when named, never part of the default set):
 
