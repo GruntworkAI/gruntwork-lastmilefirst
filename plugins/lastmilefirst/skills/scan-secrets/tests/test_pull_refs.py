@@ -98,8 +98,10 @@ def _finding(sha):
 def test_fetch_lands_refs_in_namespace_and_clears_after(pr_repo, gitleaks):
     clone, _info = pr_repo
     result = scanner.scan_pull_refs(clone, remote="origin")
-    assert gitleaks["refs_seen"] == [[
-        "refs/lmf-audit/pull/1", "refs/lmf-audit/pull/2"]]
+    [seen] = gitleaks["refs_seen"]
+    assert [r for r in seen if r.startswith("refs/lmf-audit/pull/")] == [
+        "refs/lmf-audit/pull/1", "refs/lmf-audit/pull/2"]
+    assert "refs/lmf-audit/heads/main" in seen
     assert result["refs"] == 2
     assert _namespace(clone) == ""
 
@@ -110,7 +112,7 @@ def test_counts_extra_commit_and_log_opts(pr_repo, gitleaks):
     assert result["commits"] == 1
     [opts] = gitleaks["calls"]
     assert info["extra"] in opts.split()
-    assert opts.endswith("--not --branches --remotes --tags")
+    assert opts.endswith("--not --glob=refs/lmf-audit/heads/* --glob=refs/lmf-audit/tags/*")
     assert result["status"] == "clean"
     assert result["remote"] == "origin"
     assert isinstance(result["elapsed"], float)
@@ -125,7 +127,8 @@ def test_log_opts_has_no_empty_tokens_and_each_tip_once(pr_repo, gitleaks):
     tokens = opts.split(" ")
     assert "" not in tokens
     assert tokens.count(info["extra"]) == 1
-    assert tokens[-4:] == ["--not", "--branches", "--remotes", "--tags"]
+    assert tokens[-3:] == ["--not", "--glob=refs/lmf-audit/heads/*",
+                           "--glob=refs/lmf-audit/tags/*"]
 
 
 def test_zero_commits_scanned_is_aborted_not_clean(pr_repo, gitleaks):
@@ -142,6 +145,27 @@ def test_scanned_count_line_alone_is_not_a_failure():
     assert not scanner._git_walk_failed("INF 10 commits scanned.")
     assert scanner._git_walk_failed("INF 0 commits scanned.")
     assert scanner._git_walk_failed("11:02AM ERR [git] fatal: bad revision")
+
+
+@pytest.mark.parametrize("local_ref", ["refs/heads/kept", "refs/remotes/origin/gone",
+                                       "refs/tags/kept"])
+def test_clone_refs_do_not_hide_a_commit_the_remote_serves_only_by_pull_ref(
+        pr_repo, gitleaks, local_ref):
+    clone, info = pr_repo
+    _git("update-ref", local_ref, info["extra"], cwd=clone)
+    result = scanner.scan_pull_refs(clone, remote="origin")
+    assert result["commits"] == 1
+    [opts] = gitleaks["calls"]
+    assert info["extra"] in opts.split()
+
+
+def test_remote_tags_exclude_their_commits(pr_repo, gitleaks):
+    clone, info = pr_repo
+    _git("update-ref", "refs/tags/v1", info["extra"], cwd=info["bare"])
+    result = scanner.scan_pull_refs(clone, remote="origin")
+    assert result["commits"] == 0
+    assert gitleaks["calls"] == []
+    assert _namespace(clone) == ""
 
 
 def test_finding_maps_to_its_pull_request(pr_repo, gitleaks):
@@ -228,7 +252,10 @@ def _findings_result(ticket=None):
 
 def test_describe_findings_names_numbers_and_rules_only():
     text = scanner.describe_pull_refs(_findings_result())
-    assert "Pull request refs: 2 ref(s) fetched from origin, 1 commit(s) not on any branch or tag" in text
+    assert ("Pull request refs: 2 pull request ref(s) fetched from origin, "
+            "1 commit(s) on no branch or tag of the remote") in text
+    assert "They are not reachable from any branch or tag of the repository." in text
+    assert "history rewrite" not in text
     assert "#1: 1 commit(s), rules: test-rule" in text
     assert "REDACTED-placeholder" not in text
     assert "notes.txt" not in text
@@ -276,7 +303,7 @@ def audit_env(tmp_path, monkeypatch):
 def test_audit_public_prints_block(audit_env):
     path, _state, calls = audit_env
     report = ra.audit_repo(path)
-    assert "Pull request refs: 2 ref(s) fetched from origin" in report
+    assert "Pull request refs: 2 pull request ref(s) fetched from origin" in report
     assert "#1: 1 commit(s), rules: test-rule" in report
     assert calls == [path]
 

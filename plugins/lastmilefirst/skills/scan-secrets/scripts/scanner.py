@@ -1709,8 +1709,16 @@ def scan_pushed(
 PULL_REFS_NAMESPACE = "refs/lmf-audit/"
 PULL_REFS_TICKET_KEY = "lastmilefirst.pull-refs-ticket"
 _PULL_REFS_DEST = PULL_REFS_NAMESPACE + "pull/"
+_REMOTE_HEADS_DEST = PULL_REFS_NAMESPACE + "heads/"
+_REMOTE_TAGS_DEST = PULL_REFS_NAMESPACE + "tags/"
 PULL_REFS_FETCH_TIMEOUT = 300
-NOT_ON_A_BRANCH_OR_TAG = "--not --branches --remotes --tags"
+# The exclusion is the remote's own branches and tags, fetched into the
+# namespace beside the pull heads, never the clone's refs: a clone can hold
+# branches, remote-tracking refs or tags the host no longer serves, and they
+# must not hide a commit the host serves only through a pull request ref.
+# The tokens hold no spaces (gitleaks splits --log-opts on spaces) and reach
+# git without a shell, so the globs are not expanded.
+NOT_ON_THE_REMOTE = f"--not --glob={_REMOTE_HEADS_DEST}* --glob={_REMOTE_TAGS_DEST}*"
 
 
 def _git_out(args: List[str], cwd: Optional[str], timeout: int = 60) -> Optional[str]:
@@ -1802,8 +1810,9 @@ def scan_pull_refs(repo_path: Optional[Path] = None, remote: Optional[str] = Non
     The heads land under refs/lmf-audit/pull/ for the length of the run and are
     deleted in a `finally`, so the clone ends as it started. The `/merge` refs
     are not fetched: their content is the head's plus the base's. gitleaks runs
-    with the merged config, redacted, over the commits not on any branch,
-    remote-tracking ref or tag, under the PUBLIC policy (the caller runs this
+    with the merged config, redacted, over the commits on no branch or tag of
+    the remote (its heads and tags are fetched into the same namespace; the
+    clone's own refs take no part), under the PUBLIC policy (the caller runs this
     only for a public repo).
 
     Returns a dict: status (clean, findings, no-remote, fetch-failed, aborted),
@@ -1829,7 +1838,9 @@ def scan_pull_refs(repo_path: Optional[Path] = None, remote: Optional[str] = Non
         try:
             fetch = subprocess.run(
                 ["git", "fetch", "--no-tags", "--quiet", result["remote"],
-                 f"+refs/pull/*/head:{_PULL_REFS_DEST}*"],
+                 f"+refs/pull/*/head:{_PULL_REFS_DEST}*",
+                 f"+refs/heads/*:{_REMOTE_HEADS_DEST}*",
+                 f"+refs/tags/*:{_REMOTE_TAGS_DEST}*"],
                 capture_output=True, text=True, timeout=PULL_REFS_FETCH_TIMEOUT, cwd=cwd,
             )
             reason = None if fetch.returncode == 0 else (
@@ -1844,8 +1855,8 @@ def scan_pull_refs(repo_path: Optional[Path] = None, remote: Optional[str] = Non
 
         refs = _audit_refs(cwd, _PULL_REFS_DEST)
         result["refs"] = len(refs)
-        extra_out = _git_out(["rev-list", f"--glob={_PULL_REFS_DEST}*", "--not",
-                              "--branches", "--remotes", "--tags"], cwd, timeout=120)
+        extra_out = _git_out(["rev-list", f"--glob={_PULL_REFS_DEST}*",
+                              *NOT_ON_THE_REMOTE.split()], cwd, timeout=120)
         if extra_out is None:
             result.update(status="aborted", exit=None,
                           stderr="git rev-list could not list the pull request commits")
@@ -1865,7 +1876,7 @@ def scan_pull_refs(repo_path: Optional[Path] = None, remote: Optional[str] = Non
         # report. Join the sorted, unique tips with single spaces.
         extra_set = set(extra)
         tips = sorted({sha for _name, sha in refs if sha in extra_set and sha.strip()})
-        log_opts = " ".join(tips + NOT_ON_A_BRANCH_OR_TAG.split())
+        log_opts = " ".join(tips + NOT_ON_THE_REMOTE.split())
         config_path = write_merged_config()
         findings, code, stderr = _gitleaks_report(
             ["git", "--log-opts", log_opts], "gitleaks-pullrefs-", config_path, cwd,
@@ -1927,8 +1938,8 @@ def describe_pull_refs(result: Dict[str, Any]) -> str:
         return (f"Pull request refs: could not fetch from {remote} "
                 f"({result.get('reason') or 'unknown reason'}); not checked")
 
-    lines = [f"Pull request refs: {result.get('refs', 0)} ref(s) fetched from {remote}, "
-             f"{result.get('commits', 0)} commit(s) not on any branch or tag, "
+    lines = [f"Pull request refs: {result.get('refs', 0)} pull request ref(s) fetched from "
+             f"{remote}, {result.get('commits', 0)} commit(s) on no branch or tag of the remote, "
              f"{result.get('elapsed', 0)} s"]
     if status == "aborted":
         lines.append(f"  gitleaks did not complete (exit {result.get('exit')}); "
@@ -1957,7 +1968,7 @@ def describe_pull_refs(result: Dict[str, Any]) -> str:
         where = result.get("repo") or remote
         lines.append("  Support request (fill in nothing else): Please delete the commits "
                      f"reachable only from these pull request refs in {where}: {refs}. They "
-                     "hold content removed from every branch by a history rewrite.")
+                     "are not reachable from any branch or tag of the repository.")
         lines.append("  Once it is filed, record it so the audit stops asking: "
                      f"git config --local {PULL_REFS_TICKET_KEY} \"<date or reference>\"")
     return "\n".join(lines)
