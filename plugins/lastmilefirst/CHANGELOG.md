@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-11-30
+
+**After upgrading, nothing is required.** `--audit` in a public repo now fetches its pull request refs; add `--skip-pull-refs` to opt out.
+
+### Added
+
+- **scan-secrets: `--audit` scans a public repo's pull request refs.** GitHub keeps a ref per pull request (`refs/pull/<number>/head`), a clone does not fetch them, and a history rewrite does not reach them, so the history scan could report clean while the host still served the removed text. In a repo whose visibility resolves as public (GitHub's answer, else the declared one), the audit fetches those heads into `refs/lmf-audit/`, runs gitleaks with the merged rules, redacted, over only the commits no branch, remote-tracking ref or tag holds, and deletes the namespace again on every path, so the clone ends as it started. The block prints a counts line, then per pull request the number, commit count and rule ids (never a matched term, file path or line), the text of a support request naming only the refs, and the command to record it once filed (`git config --local lastmilefirst.pull-refs-ticket "<date or reference>"`). With a request recorded, the rows still print and the request text is replaced by the record. A private or internal repo is not fetched. It never runs in the hooks, `--all`, or at session start. The audit's exit code stays 0.
+- **scan-secrets: `--skip-pull-refs`**, an `--audit` sub-option that leaves the pull request check out.
+
 ## [0.40.0] - 2026-11-29
 
 **After upgrading, nothing is required.** To close a repo's `.gitignore` gap, run `/run-scan-secrets --apply gitignore-patterns` in it.
