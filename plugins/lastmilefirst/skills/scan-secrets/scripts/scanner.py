@@ -1766,6 +1766,22 @@ def _clear_audit_refs(cwd: Optional[str]) -> None:
         _git_out(["update-ref", "-d", name], cwd, timeout=10)
 
 
+_ZERO_COMMITS_SCANNED = re.compile(r"(?<!\d)0 commits scanned")
+_GIT_ERR_LINE = re.compile(r"\bERR\b.*\[git\]")
+
+
+def _git_walk_failed(stderr: Optional[str]) -> bool:
+    """True when gitleaks' log shows the git walk failed or scanned nothing.
+
+    With a git error under --log-opts, gitleaks 8.30.1 still exits 0 and
+    writes an empty report ("0 commits scanned"), so the report file alone
+    does not prove the scan ran. Called only when there are commits to scan.
+    """
+    text = stderr or ""
+    return bool(_ZERO_COMMITS_SCANNED.search(text)
+                or any(_GIT_ERR_LINE.search(line) for line in text.splitlines()))
+
+
 def pull_refs_ticket(repo_path: Optional[Path] = None) -> Optional[str]:
     """The recorded support request (`lastmilefirst.pull-refs-ticket`), or None."""
     out = _git_out(["config", "--local", "--get", PULL_REFS_TICKET_KEY],
@@ -1844,14 +1860,17 @@ def scan_pull_refs(repo_path: Optional[Path] = None, remote: Optional[str] = Non
             result.update(status="aborted", exit=None, stderr=err)
             return result
 
+        # gitleaks splits --log-opts on spaces; an empty token (a stray
+        # space) makes git fail, and gitleaks then exits 0 with an empty
+        # report. Join the sorted, unique tips with single spaces.
         extra_set = set(extra)
-        tips = list(dict.fromkeys(sha for _name, sha in refs if sha in extra_set))
-        log_opts = f"{' '.join(tips)} {NOT_ON_A_BRANCH_OR_TAG}"
+        tips = sorted({sha for _name, sha in refs if sha in extra_set and sha.strip()})
+        log_opts = " ".join(tips + NOT_ON_A_BRANCH_OR_TAG.split())
         config_path = write_merged_config()
         findings, code, stderr = _gitleaks_report(
             ["git", "--log-opts", log_opts], "gitleaks-pullrefs-", config_path, cwd,
             is_public=True)
-        if findings is None:
+        if findings is None or _git_walk_failed(stderr):
             result.update(status="aborted", exit=code, stderr=stderr)
             return result
         findings, _lines = apply_visibility_policy(findings, "PUBLIC")
