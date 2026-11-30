@@ -24,3 +24,19 @@ Thumbs.db
 .env
 .venv/
 venv/
+
+# Secret-bearing file types (lastmilefirst scan-secrets)
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.tfstate
+*.tfstate.*
+terraform.tfvars
+terraform.tfvars.*
+*.credentials
+credentials.json
+service-account*.json
